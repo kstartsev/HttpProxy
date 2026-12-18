@@ -39,11 +39,9 @@ CacheEntry::Chunk read_at(int fd, std::size_t offset, std::size_t size) {
 
 bool CacheBudget::reserve(std::size_t bytes) {
     auto used = used_.load();
-    while (bytes <= maximum_ - used) {
+    while (bytes <= capacity_.load() - used) {
         if (used_.compare_exchange_weak(used, used + bytes)) return true;
     }
-    auto pressure = pressure_.load();
-    while (pressure < bytes && !pressure_.compare_exchange_weak(pressure, bytes)) {}
     return false;
 }
 
@@ -51,7 +49,9 @@ void CacheBudget::release(std::size_t bytes) { used_.fetch_sub(bytes); }
 
 std::size_t CacheBudget::used() const { return used_.load(); }
 
-std::size_t CacheBudget::pressure() { return pressure_.exchange(0); }
+std::size_t CacheBudget::capacity() const { return capacity_.load(); }
+
+void CacheBudget::grow(std::size_t capacity) { capacity_.store(capacity); }
 
 CacheEntry::CacheEntry(std::string key, std::shared_ptr<CacheBudget> budget, bool retained)
     : key_(std::move(key)), budget_(std::move(budget)), retained_(retained) {}
@@ -60,13 +60,13 @@ CacheEntry::~CacheEntry() {
     if (retained_) budget_->release(bytes_);
 }
 
-bool CacheEntry::append(std::string data, const Wake& make_room) {
+bool CacheEntry::append(std::string data, const std::function<void(std::size_t)>& make_room) {
     auto chunk = std::make_shared<const std::string>(std::move(data));
     std::unique_lock lock(mutex_);
     if (canceled_ || (!retained_ && readers_.empty())) return false;
     if (retained_ && !budget_->reserve(chunk->size())) {
         lock.unlock();
-        make_room();
+        make_room(chunk->size());
         lock.lock();
         if (canceled_) return false;
         if (!budget_->reserve(chunk->size())) {
@@ -195,11 +195,15 @@ CacheEntry::Chunk CacheEntry::failure() {
     return error_;
 }
 
+CacheEntry::Chunk CacheEntry::internal_error_response() noexcept {
+    return Chunk(Chunk{}, &internal_error);
+}
+
 void CacheEntry::finish_internal_error() {
     std::lock_guard lock(mutex_);
     if (retained_) budget_->release(bytes_);
     retained_ = false;
-    error_ = Chunk(Chunk{}, &internal_error);
+    error_ = internal_error_response();
     finished_ = true;
     notify_locked();
 }
@@ -222,7 +226,8 @@ void CacheEntry::trim_locked() {
 }
 
 Cache::Cache(std::size_t initial, std::size_t maximum, int ttl)
-    : maximum_(maximum), capacity_(initial), budget_(std::make_shared<CacheBudget>(maximum)), ttl_(ttl), gc_(&Cache::collect, this) {}
+    : maximum_(maximum), budget_(std::make_shared<CacheBudget>(initial)),
+      ttl_(ttl), gc_(&Cache::collect, this) {}
 
 Cache::~Cache() {
     cancel();
@@ -263,8 +268,9 @@ void Cache::changed() {
     cv_.notify_one();
 }
 
-void Cache::make_room() {
+void Cache::make_room(std::size_t bytes) {
     std::unique_lock lock(mutex_);
+    pending_bytes_ = std::max(pending_bytes_, bytes);
     const auto generation = generation_;
     dirty_ = true;
     cv_.notify_one();
@@ -289,10 +295,16 @@ void Cache::collect() {
         cv_.wait(lock, [&] { return stopping_ || dirty_; });
         if (stopping_) break;
         dirty_ = false;
-        const auto pressure = std::min(budget_->pressure(), maximum_);
+        const auto requested = std::exchange(pending_bytes_, 0);
         auto bytes = budget_->used();
-        capacity_ = std::max(capacity_, bytes);
-        const auto target = std::min(capacity_, maximum_ - pressure);
+        auto capacity = budget_->capacity();
+        if (requested <= maximum_ && requested > capacity - bytes && capacity < maximum_) {
+            const auto required = bytes + std::min(requested, maximum_ - bytes);
+            const auto doubled = capacity + std::min(capacity, maximum_ - capacity);
+            capacity = std::max(required, doubled);
+            budget_->grow(capacity);
+        }
+        const auto target = requested <= capacity ? capacity - requested : capacity;
         const auto now = CacheEntry::Clock::now();
         for (auto pos = lru_.end(); pos != lru_.begin();) {
             auto candidate = std::prev(pos);

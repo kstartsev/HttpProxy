@@ -17,16 +17,16 @@
 
 class CacheBudget {
 public:
-    explicit CacheBudget(std::size_t maximum) : maximum_(maximum) {}
+    explicit CacheBudget(std::size_t initial) : capacity_(initial) {}
     bool reserve(std::size_t bytes);
     void release(std::size_t bytes);
     std::size_t used() const;
-    std::size_t pressure();
+    std::size_t capacity() const;
+    void grow(std::size_t capacity);
 
 private:
-    const std::size_t maximum_;
+    std::atomic<std::size_t> capacity_;
     std::atomic<std::size_t> used_{0};
-    std::atomic<std::size_t> pressure_{0};
 };
 
 class CacheEntry {
@@ -44,7 +44,7 @@ public:
     CacheEntry(std::string key, std::shared_ptr<CacheBudget> budget, bool retained);
     ~CacheEntry();
     const std::string& key() const { return key_; }
-    bool append(std::string data, const Wake& make_room);
+    bool append(std::string data, const std::function<void(std::size_t)>& make_room);
     void finish(std::string error = {});
     void passthrough();
     void invalidate();
@@ -55,6 +55,7 @@ public:
     bool reusable(Clock::time_point now, Clock::duration ttl);
     bool evictable();
     Chunk failure();
+    static Chunk internal_error_response() noexcept;
     void finish_internal_error();
 
 private:
@@ -97,7 +98,7 @@ public:
     ~Cache();
     Lookup acquire(const std::string& key, CacheEntry::Wake wake, bool cacheable);
     void changed();
-    void make_room();
+    void make_room(std::size_t bytes);
     void cancel();
     void join();
 
@@ -109,7 +110,7 @@ private:
     void collect();
 
     const std::size_t maximum_;
-    std::size_t capacity_;
+    std::size_t pending_bytes_ = 0;
     const std::shared_ptr<CacheBudget> budget_;
     const std::chrono::seconds ttl_;
     std::mutex mutex_;

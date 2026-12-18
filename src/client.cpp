@@ -10,6 +10,7 @@
 #include <array>
 #include <cerrno>
 #include <list>
+#include <new>
 #include <stdexcept>
 #include <system_error>
 
@@ -49,18 +50,35 @@ public:
                 if (closing_ && !output_ && sent_ == 0) output_ = entry_->failure();
             }
             return output_ || !closing_;
+        } catch (const std::bad_alloc&) {
+            return allocation_failure();
         } catch (const std::exception& e) {
-            if (sent_ != 0) {
-                LOG_ERROR("fd=" << fd() << " url=" << url_ << " " << e.what());
-                return false;
+            try {
+                if (sent_ != 0) {
+                    LOG_ERROR("fd=" << fd() << " url=" << url_ << " " << e.what());
+                    return false;
+                }
+                release();
+                error(500, "Internal Server Error", e.what());
+                return true;
+            } catch (const std::bad_alloc&) {
+                return allocation_failure();
             }
-            release();
-            error(500, "Internal Server Error", e.what());
-            return true;
         }
     }
 
 private:
+    bool allocation_failure() {
+        if (sent_ != 0 || allocation_failed_) return false;
+        release();
+        output_ = CacheEntry::internal_error_response();
+        offset_ = 0;
+        waiting_for_request_ = false;
+        closing_ = true;
+        allocation_failed_ = true;
+        return true;
+    }
+
     void release() {
         if (!entry_) return;
         entry_->unsubscribe(reader_);
@@ -140,10 +158,14 @@ private:
                 proxy_.fetch(entry_, {request_.host, request_.port,
                     http::build_upstream_request(request_, std::string_view(input_).substr(head_)),
                     url_, cacheable, fd()});
-            } catch (const std::exception& e) {
-                LOG_ERROR("fd=" << fd() << " url=" << url_ << " " << e.what());
+            } catch (const std::bad_alloc&) {
                 entry_->finish_internal_error();
                 proxy_.cache.changed();
+                throw;
+            } catch (const std::exception& e) {
+                entry_->finish_internal_error();
+                proxy_.cache.changed();
+                LOG_ERROR("fd=" << fd() << " url=" << url_ << " " << e.what());
             }
         }
     }
@@ -178,6 +200,7 @@ private:
     std::size_t sent_ = 0;
     bool waiting_for_request_ = true;
     bool closing_ = false;
+    bool allocation_failed_ = false;
 };
 }
 

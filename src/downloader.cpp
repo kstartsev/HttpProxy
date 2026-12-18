@@ -206,7 +206,7 @@ private:
 
     bool publish(std::string data) {
         if (data.empty()) return true;
-        if (!entry_->append(std::move(data), [this] { proxy_.cache.make_room(); })) {
+        if (!entry_->append(std::move(data), [this](std::size_t bytes) { proxy_.cache.make_room(bytes); })) {
             entry_->invalidate();
             entry_->finish();
             return false;

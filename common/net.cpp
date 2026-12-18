@@ -25,7 +25,11 @@ constexpr int kSendFlags = 0;
 
 std::string error_string(int err) { return std::generic_category().message(err); }
 
-void ignore_sigpipe() { std::signal(SIGPIPE, SIG_IGN); }
+void ignore_sigpipe() {
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        throw std::system_error(errno, std::generic_category(), "signal SIGPIPE");
+    }
+}
 
 bool parse_port(std::string_view text, std::uint16_t& port) {
     unsigned value = 0;
@@ -75,7 +79,9 @@ Fd listen_tcp(std::uint16_t port, int backlog) {
     if (!fd.valid()) throw std::system_error(errno, std::generic_category(), "socket");
 
     const int one = 1;
-    ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0) {
+        throw std::system_error(errno, std::generic_category(), "setsockopt SO_REUSEADDR");
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
